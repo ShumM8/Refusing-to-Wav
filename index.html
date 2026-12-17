@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Recording to WAV</title>
+<meta name="theme-color" content="#10141b">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>
+:root{--bg:#eef1f5;--panel:#fff;--fg:#17202e;--mut:#56637a;--line:#c6cedb;--acc:#1d5fd6;--on:#fff;--bad:#b3261e;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#10141b;--panel:#1a202a;--fg:#e8edf5;--mut:#9aa7bc;--line:#333d4d;--acc:#7aa8ff;--on:#0b1220;--bad:#ff8a80}}
+html,body{margin:0}
+body{background:var(--bg);color:var(--fg);font:17px/1.5 system-ui,sans-serif}
+main{max-width:34rem;margin:auto;box-sizing:border-box;padding:max(2rem,env(safe-area-inset-top,0px)) max(16px,env(safe-area-inset-right,0px)) max(2rem,env(safe-area-inset-bottom,0px)) max(16px,env(safe-area-inset-left,0px));display:flex;flex-direction:column;gap:1rem}
+h1{margin:0;font-size:1.7rem} p{margin:0;color:var(--mut)}
+.pick,button,a.btn{display:block;box-sizing:border-box;text-align:center;border-radius:10px;padding:.9rem 1rem;font:600 1rem/1.3 system-ui,sans-serif;cursor:pointer;text-decoration:none}
+.pick{border:2px dashed var(--acc);color:var(--acc);background:var(--panel);padding-block:2rem;position:relative}
+.pick input{position:absolute;inset:0;opacity:0;width:100%;cursor:pointer}
+.pick:focus-within,button:focus-visible,a.btn:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+button{border:0;background:var(--acc);color:var(--on)}
+ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:.5rem}
+li{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:.75rem 1rem;overflow-wrap:anywhere}
+li span{display:block;color:var(--mut);font-size:.9rem} li.bad span{color:var(--bad)}
+a.btn{border:2px solid var(--acc);color:var(--acc);margin-top:.5rem;padding:.55rem 1rem}
+</style>
+</head>
+<body>
+<main>
+<h1>Recording to WAV</h1>
+<p>Choose your screen recordings and get their audio as WAV files. Everything happens on your phone, and your videos are never uploaded.</p>
+<label class="pick">Choose videos<input id="files" type="file" accept="video/*,.mp4,.mov,.m4v,.3gp,.webm,.mkv" multiple></label>
+<ul id="list" aria-live="polite"></ul>
+<button id="save" hidden>Save all as .zip</button>
+<p id="note"></p>
+</main>
+<script>
+
+const str=(d,o)=>String.fromCharCode(d.getUint8(o),d.getUint8(o+1),d.getUint8(o+2),d.getUint8(o+3));
+function boxes(d,start,end){const out=[];let o=start;while(o+8<=end){let n=d.getUint32(o),h=8;const t=str(d,o+4);if(n===1){n=Number(d.getBigUint64(o+8));h=16}else if(n===0)n=end-o;if(n<h||o+n>end)break;out.push({t,s:o+h,e:o+n});o+=n}return out}
+const kid=(d,b,t)=>b&&boxes(d,b.s,b.e).find(x=>x.t===t);
+function aacConfig(d,esds){let o=esds.s+4;
+  const desc=()=>{const tag=d.getUint8(o++);let n=0,b;do{b=d.getUint8(o++);n=n*128+(b&127)}while(b&128);return{tag,n}};
+  while(o<esds.e){const{tag,n}=desc();
+    if(tag===3){const f=d.getUint8(o+2);o+=3;if(f&128)o+=2;if(f&64)o+=1+d.getUint8(o);if(f&32)o+=2}
+    else if(tag===4)o+=13;
+    else if(tag===5){const a=d.getUint8(o),b=d.getUint8(o+1);return{type:a>>3,freq:((a&7)<<1)|(b>>7),ch:(b>>3)&15}}
+    else o+=n}
+  return null}
+async function readMoov(file){let o=0;while(o+8<=file.size){const d=new DataView(await file.slice(o,o+16).arrayBuffer());let n=d.getUint32(0);if(n===1)n=Number(d.getBigUint64(8));else if(n===0)n=file.size-o;if(str(d,4)==='moov')return new DataView(await file.slice(o,o+n).arrayBuffer());if(n<8)break;o+=n}return null}
+/* Pull each AAC track out of an MP4/MOV as an ADTS stream, reading only the audio bytes. */
+async function extractAac(file){
+  const d=await readMoov(file);if(!d)return[];
+  const moov=boxes(d,0,d.byteLength)[0],tracks=[];
+  for(const trak of boxes(d,moov.s,moov.e).filter(b=>b.t==='trak')){
+    const mdia=kid(d,trak,'mdia'),hdlr=kid(d,mdia,'hdlr');
+    if(!hdlr||str(d,hdlr.s+8)!=='soun')continue;
+    const stbl=kid(d,kid(d,mdia,'minf'),'stbl'),stsd=kid(d,stbl,'stsd'),stsz=kid(d,stbl,'stsz'),stsc=kid(d,stbl,'stsc');
+    const co=kid(d,stbl,'stco'),co64=kid(d,stbl,'co64');
+    const entry=stsd&&boxes(d,stsd.s+8,stsd.e)[0];
+    if(!entry||entry.t!=='mp4a'||!stsz||!stsc||!(co||co64))return[];
+    const ver=d.getUint16(entry.s+8),inner={s:entry.s+28+(ver===1?16:ver===2?36:0),e:entry.e};
+    const esds=kid(d,inner,'esds')||kid(d,kid(d,inner,'wave'),'esds');
+    const cfg=esds&&aacConfig(d,esds);
+    const rates=[96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350];
+    if(!cfg||!rates[cfg.freq]||!cfg.ch||cfg.ch>7)return[];
+    const fixed=d.getUint32(stsz.s+4),count=d.getUint32(stsz.s+8);
+    const size=i=>fixed||d.getUint32(stsz.s+12+i*4);
+    const chunks=d.getUint32((co||co64).s+4),runs=d.getUint32(stsc.s+4);
+    const parts=[];let sample=0,run=0,buf=null,base=0;
+    const profile=(cfg.type>=1&&cfg.type<=4?cfg.type:2)-1;
+    for(let c=0;c<chunks&&sample<count;c++){
+      while(run+1<runs&&d.getUint32(stsc.s+8+(run+1)*12)<=c+1)run++;
+      const per=d.getUint32(stsc.s+8+run*12+4);
+      const off=co?d.getUint32(co.s+8+c*4):Number(d.getBigUint64(co64.s+8+c*8));
+      let len=0;for(let i=0;i<per&&sample+i<count;i++)len+=size(sample+i);
+      if(!buf||off<base||off+len>base+buf.length){base=off;buf=new Uint8Array(await file.slice(off,off+Math.max(len,4<<20)).arrayBuffer())}
+      let p=off-base;
+      for(let i=0;i<per&&sample<count;i++,sample++){const n=size(sample),f=n+7;
+        parts.push(new Uint8Array([255,241,(profile<<6)|(cfg.freq<<2)|(cfg.ch>>2),((cfg.ch&3)<<6)|(f>>11),(f>>3)&255,((f&7)<<5)|31,252]),buf.slice(p,p+n));p+=n}
+    }
+    if(parts.length)tracks.push({rate:rates[cfg.freq],blob:new Blob(parts)});
+  }
+  return tracks;
+}
+function wav(audio){const ch=audio.numberOfChannels,n=audio.length,bytes=n*ch*2,out=new DataView(new ArrayBuffer(44+bytes));
+  const tag=(o,s)=>[...s].forEach((c,i)=>out.setUint8(o+i,c.charCodeAt(0)));
+  tag(0,'RIFF');out.setUint32(4,36+bytes,true);tag(8,'WAVE');tag(12,'fmt ');out.setUint32(16,16,true);out.setUint16(20,1,true);out.setUint16(22,ch,true);
+  out.setUint32(24,audio.sampleRate,true);out.setUint32(28,audio.sampleRate*ch*2,true);out.setUint16(32,ch*2,true);out.setUint16(34,16,true);tag(36,'data');out.setUint32(40,bytes,true);
+  for(let c=0;c<ch;c++){const x=audio.getChannelData(c);for(let i=0;i<n;i++){const v=Math.max(-1,Math.min(1,x[i]));out.setInt16(44+(i*ch+c)*2,v<0?v*32768:v*32767,true)}}
+  return new Uint8Array(out.buffer)}
+const table=Array.from({length:256},(_,n)=>{for(let k=0;k<8;k++)n=n&1?0xedb88320^(n>>>1):n>>>1;return n>>>0});
+function crc32(u){let c=~0;for(let i=0;i<u.length;i++)c=table[(c^u[i])&255]^(c>>>8);return(~c)>>>0}
+/* Uncompressed zip: the download service doesn't accept bare .wav files. */
+function zip(files){const parts=[],dir=[];let off=0,dirLen=0;const enc=new TextEncoder();
+  for(const f of files){const name=enc.encode(f.name),size=f.blob.size;
+    const h=new DataView(new ArrayBuffer(30));h.setUint32(0,0x04034b50,true);h.setUint16(4,20,true);h.setUint16(6,0x800,true);h.setUint16(12,33,true);h.setUint32(14,f.crc,true);h.setUint32(18,size,true);h.setUint32(22,size,true);h.setUint16(26,name.length,true);
+    const c=new DataView(new ArrayBuffer(46));c.setUint32(0,0x02014b50,true);c.setUint16(4,20,true);c.setUint16(6,20,true);c.setUint16(8,0x800,true);c.setUint16(14,33,true);c.setUint32(16,f.crc,true);c.setUint32(20,size,true);c.setUint32(24,size,true);c.setUint16(28,name.length,true);c.setUint32(42,off,true);
+    parts.push(h,name,f.blob);dir.push(c,name);off+=30+name.length+size;dirLen+=46+name.length}
+  const e=new DataView(new ArrayBuffer(22));e.setUint32(0,0x06054b50,true);e.setUint16(8,files.length,true);e.setUint16(10,files.length,true);e.setUint32(12,dirLen,true);e.setUint32(16,off,true);
+  return new Blob([...parts,...dir,e],{type:'application/zip'})}
+
+const $=id=>document.getElementById(id);
+const done=[],used=new Set();let queue=Promise.resolve();
+function decode(buf,rate){const Ctx=window.OfflineAudioContext||window.webkitOfflineAudioContext;const ctx=new Ctx(2,1,rate);return new Promise((ok,no)=>{const p=ctx.decodeAudioData(buf,ok,no);if(p)p.catch(no)})}
+function unique(base){let n=base+'.wav',i=2;while(used.has(n))n=base+' '+(i++)+'.wav';used.add(n);return n}
+function download(blob,name){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),60000)}
+async function convert(file,li,status){
+  status.textContent='Converting\u2026';
+  try{
+    let tracks=[];try{tracks=await extractAac(file)}catch(e){}
+    const audios=[];
+    try{for(const t of tracks)audios.push(await decode(await t.blob.arrayBuffer(),t.rate))}catch(e){audios.length=0}
+    if(!audios.length)audios.push(await decode(await file.arrayBuffer(),48000));
+    const base=file.name.replace(/\.[^.]+$/,'');
+    const s=Math.round(audios[0].duration);
+    status.textContent='Ready: '+Math.floor(s/60)+':'+String(s%60).padStart(2,'0');
+    audios.forEach((a,i)=>{const u=wav(a),name=unique(base+(audios.length>1?' track '+(i+1):'')),blob=new Blob([u],{type:'audio/wav'});
+      done.push({name,crc:crc32(u),blob});
+      const b=document.createElement('a');b.className='btn';b.href='#';b.textContent='Save '+name;
+      b.addEventListener('click',e=>{e.preventDefault();download(blob,name)});li.append(b)});
+    $('save').hidden=done.length<2;
+  }catch(e){li.className='bad';status.textContent="Couldn't get audio from this video. It may have no sound, or be too large for the phone's memory. Try a shorter clip."}
+}
+$('files').addEventListener('change',ev=>{
+  for(const file of ev.target.files){const li=document.createElement('li'),status=document.createElement('span');li.textContent=file.name;status.textContent='Waiting\u2026';li.append(status);$('list').append(li);queue=queue.then(()=>convert(file,li,status))}
+  ev.target.value='';
+});
+$('save').addEventListener('click',()=>{download(zip(done),'recordings-wav.zip');$('note').textContent='Zip saved to Downloads.'});
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+</script>
+</body>
+</html>
